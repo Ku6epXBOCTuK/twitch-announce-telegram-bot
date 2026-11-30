@@ -57,6 +57,8 @@ export async function GET(): Promise<Response> {
 				appConfig.discord.streamOnlineWebhookUrl,
 			),
 			discordPostsWebhookSet: Boolean(appConfig.discord.postsWebhookUrl),
+			musicChannelIdSet: Boolean(appConfig.music.channelId),
+			musicWebhookSecretSet: Boolean(appConfig.music.webhookSecret),
 			twitchClientIdSet: Boolean(appConfig.twitch.clientId),
 			broadcasterUserId: appConfig.twitch.broadcasterUserId,
 		},

@@ -2,8 +2,9 @@
 
 Бот в личке: присылаешь ему сообщение → он постит его в Telegram-канал и
 Discord-канал с изображениями из сообщения. Когда начинается стрим на Twitch →
-бот отправляет уведомление в отдельный Discord-канал. Без серверов: только
-webhook, serverless Vercel.
+бот отправляет уведомление в отдельный Discord-канал. Дополнительно бот может
+принимать webhook с названием трека и постить его в отдельный music-канал. Без
+серверов: только webhook, serverless Vercel.
 
 Технический план: [`docs/PLAN-BOT.md`](docs/PLAN-BOT.md).
 
@@ -30,6 +31,8 @@ webhook, serverless Vercel.
 | `TELEGRAM_CHANNEL_ID`               | да           | Шаг 1: id канала (`@channel` или `-100...`)             | куда постить                          |
 | `ALLOWED_USER_IDS`                  | да           | Шаг 1: твой Telegram user_id                            | кто может отправлять сообщения боту   |
 | `TELEGRAM_WEBHOOK_SECRET`           | нет          | Шаг 4: как и `EVENTSUB_SECRET`                          | защита webhook Telegram (желательно)  |
+| `TELEGRAM_MUSIC_CHANNEL_ID`         | нет          | Шаг 1: id music-канала (`@channel` или `-100...`)       | куда постить треки из music webhook   |
+| `MUSIC_WEBHOOK_SECRET`              | нет          | Шаг 4: сгенерировать случайную строку                   | защита `POST /api/music`              |
 | `DISCORD_STREAM_ONLINE_WEBHOOK_URL` | нет          | Discord: вебхук канала уведомлений                      | публикация сообщений о начале стрима  |
 | `DISCORD_POSTS_WEBHOOK_URL`         | нет          | Discord: вебхук канала для постов                       | публикация сообщений из лички         |
 | `TWITCH_CLIENT_ID`                  | да           | Шаг 3: dev.twitch.tv → приложение                       | идентификатор приложения              |
@@ -138,6 +141,27 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
    - или GET `https://<project>.vercel.app/api/setup`;
    - или локально: `npm run subscribe`. Подписка идемпотентная: повторный запуск
      дубль не создаст.
+
+## 7. Music webhook (опционально)
+
+1. Создай отдельный Telegram-канал для music feed и добавь бота **админом** с
+   правом публиковать сообщения.
+2. Узнай ID канала так же, как в [Шаге 1](#1-telegram-бот-и-канал), и сохрани в
+   `TELEGRAM_MUSIC_CHANNEL_ID`.
+3. Сгенерируй `MUSIC_WEBHOOK_SECRET` (как в [Шаге 4](#4-секреты)) и сохрани в
+   env на Vercel.
+4. Отправляй `POST` на `https://<project>.vercel.app/api/music`:
+
+   ```bash
+   curl -X POST "https://<project>.vercel.app/api/music" \
+     -H "Content-Type: application/json" \
+     -H "x-webhook-secret: <MUSIC_WEBHOOK_SECRET>" \
+     -d '{"track":"Artist - Title"}'
+   ```
+
+   Успех: `{"ok":true}`. Неверный секрет: `401`. Невалидный JSON или пустой
+   `track`: `400`. Если env music-фичи не настроены, endpoint вернёт `500` с
+   описанием конфигурации.
 
 ## Управление подпиской
 

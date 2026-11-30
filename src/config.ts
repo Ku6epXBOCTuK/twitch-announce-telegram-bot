@@ -20,6 +20,10 @@ export type AppConfig = {
 		broadcasterUserId: string;
 		eventSubSecret: string;
 	};
+	music: {
+		channelId?: string;
+		webhookSecret?: string;
+	};
 	baseUrl: string;
 	buttons: Button[];
 	templates: {
@@ -29,7 +33,6 @@ export type AppConfig = {
 
 let cached: AppConfig | null = null;
 
-/** Лениво собирает конфиг и кэширует. Кидает ошибку с именем переменной при первом вызове. */
 export function getConfig(): AppConfig {
 	if (!cached) {
 		cached = buildConfig();
@@ -83,10 +86,13 @@ function buildConfig(): AppConfig {
 			broadcasterUserId: requiredEnv("TWITCH_BROADCASTER_USER_ID"),
 			eventSubSecret: requiredEnv("EVENTSUB_SECRET"),
 		},
+		music: {
+			channelId: process.env.TELEGRAM_MUSIC_CHANNEL_ID?.trim() || undefined,
+			webhookSecret: process.env.MUSIC_WEBHOOK_SECRET?.trim() || undefined,
+		},
 		baseUrl,
 		buttons,
 		templates: {
-			// сообщение из бота (1:1 как было), без шаблонизации
 			streamOnline: "🎬 {channel} запустила стрим, не пропусти!\n\n{title}",
 		},
 	};
