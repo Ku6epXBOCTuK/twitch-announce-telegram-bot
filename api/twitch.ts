@@ -41,6 +41,24 @@ async function load(): Promise<{
 	};
 }
 
+const PUBLISH_TIMEOUT_MS = 8000;
+
+function withTimeout<T>(
+	promise: Promise<T>,
+	ms: number,
+	label: string,
+): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			reject(new Error(`${label} timed out after ${ms}ms`));
+		}, ms);
+	});
+	return Promise.race([promise, timeout]).finally(() => {
+		if (timer) clearTimeout(timer);
+	});
+}
+
 export async function POST(request: Request): Promise<Response> {
 	let appConfig: AppConfig;
 	let bot: Telegraf;
@@ -60,7 +78,6 @@ export async function POST(request: Request): Promise<Response> {
 	const messageType = request.headers.get("twitch-eventsub-message-type") ?? "";
 	const messageId = request.headers.get("twitch-eventsub-message-id") ?? "";
 
-	// 1. Подтверждение владения колбэком: вернуть challenge как есть.
 	if (messageType === "webhook_callback_verification") {
 		const parsed = JSON.parse(rawBody) as { challenge?: string };
 		if (typeof parsed.challenge !== "string") {
@@ -77,7 +94,6 @@ export async function POST(request: Request): Promise<Response> {
 		});
 	}
 
-	// 2. Проверка, что сообщение действительно от Twitch.
 	const timestamp =
 		request.headers.get("twitch-eventsub-message-timestamp") ?? "";
 	const signature =
@@ -92,7 +108,6 @@ export async function POST(request: Request): Promise<Response> {
 		return new Response("bad signature", { status: 403 });
 	}
 
-	// 3. Твич сам отозвал подписку — сообщаем и логируем причину.
 	if (messageType === "revocation") {
 		console.warn("EventSub revocation:", rawBody);
 		await notify(`🚫 Twitch отозвал подписку:\n${rawBody.slice(0, 1200)}`);
@@ -103,7 +118,6 @@ export async function POST(request: Request): Promise<Response> {
 		return new Response(null, { status: 204 });
 	}
 
-	// 4. Обработка события запуска стрима.
 	const notification = JSON.parse(rawBody) as Notification;
 	if (notification.subscription?.type !== "stream.online") {
 		console.log(
@@ -117,20 +131,48 @@ export async function POST(request: Request): Promise<Response> {
 	const event = notification.event ?? {};
 	const channel =
 		event.broadcaster_user_name ?? event.broadcaster_user_login ?? "стример";
-	await notify(
-		`🟣 stream.online от ${channel} (id ${event.broadcaster_user_id ?? "?"}), message ${messageId}, retry ${retry}`,
-	);
+	const context = {
+		messageId,
+		retry,
+		broadcasterUserId: event.broadcaster_user_id ?? "?",
+		channel,
+	};
+	console.log("stream.online received:", context);
+	const deadline = Date.now() + 8500;
+	const budget = (cap = PUBLISH_TIMEOUT_MS) =>
+		Math.min(cap, Math.max(1000, deadline - Date.now()));
 
-	// Событие уже принято и подпись проверена, поэтому Twitch нужно подтвердить
-	// в любом случае. Если ответить не-2xx, Twitch повторит доставку того же
-	// message-id (вплоть до отзыва подписки со статусом
-	// notification_failures_exceeded) — это лишние запросы и дубли постов.
-	// Сбои обрабатываем отдельно и только уведомляем админов: у сбора данных о
-	// стриме и у публикации в Telegram разные причины и разные подсказки.
 	try {
-		const stream = await twitch
-			.getApiClient()
-			.streams.getStreamByUserId(event.broadcaster_user_id ?? "");
+		await withTimeout(
+			notify(
+				`🟣 stream.online от ${channel} (id ${event.broadcaster_user_id ?? "?"}), message ${messageId}, retry ${retry}`,
+			),
+			budget(),
+			"notifyAdmins stream.online received",
+		);
+		console.log("stream.online notifyAdmins received ok:", { messageId });
+	} catch (err) {
+		console.error("stream.online notifyAdmins received failed:", {
+			...context,
+			reason: describeError(err),
+		});
+	}
+
+	try {
+		console.log("stream.online fetch start:", context);
+		const stream = await withTimeout(
+			twitch
+				.getApiClient()
+				.streams.getStreamByUserId(event.broadcaster_user_id ?? ""),
+			budget(),
+			`Twitch getStreamByUserId ${event.broadcaster_user_id ?? "?"}`,
+		);
+		console.log("stream.online fetch ok:", {
+			...context,
+			title: stream?.title ?? "—",
+			gameName: stream?.gameName ?? "—",
+		});
+
 		const text = share.renderTemplate(appConfig.templates.streamOnline, {
 			channel,
 			title: stream?.title ?? "—",
@@ -147,50 +189,149 @@ export async function POST(request: Request): Promise<Response> {
 					},
 				]
 			: [];
+		const telegramTarget = `канал ${appConfig.telegram.channelId}`;
+		const imageBytes = image?.data.byteLength ?? 0;
+		console.log("stream.online publish start:", {
+			...context,
+			telegramTarget,
+			telegramMethod: image ? "sendPhoto" : "sendMessage",
+			imageFilename: image?.filename ?? null,
+			imageBytes,
+			captionLength: text.length,
+			discordConfigured: discord.discordWebhookConfigured("stream"),
+		});
+
+		const telegramLeg = async () => {
+			console.log("stream.online telegram start:", {
+				...context,
+				telegramTarget,
+				method: image ? "sendPhoto" : "sendMessage",
+				imageBytes,
+				captionLength: text.length,
+			});
+			try {
+				const result = await withTimeout(
+					share.postToChannel(bot.telegram, text, {
+						withImage: true,
+						image,
+					}),
+					budget(),
+					`Telegram ${image ? "sendPhoto" : "sendMessage"} ${telegramTarget}`,
+				);
+				console.log("stream.online telegram ok:", {
+					...context,
+					telegramTarget,
+					message_id: result.message_id,
+				});
+				return result;
+			} catch (err) {
+				console.error("stream.online telegram failed:", {
+					...context,
+					telegramTarget,
+					method: image ? "sendPhoto" : "sendMessage",
+					reason: describeTelegramFailure(err, telegramTarget),
+				});
+				throw err;
+			}
+		};
+
+		const discordLeg = async () => {
+			if (!discord.discordWebhookConfigured("stream")) {
+				console.log("stream.online discord skipped:", {
+					...context,
+					reason: "not configured",
+				});
+				return { skipped: true as const };
+			}
+			console.log("stream.online discord start:", {
+				...context,
+				attachments: discordAttachments.length,
+				contentLength: text.length,
+			});
+			try {
+				const result = await withTimeout(
+					discord.postToDiscord("stream", text, discordAttachments),
+					budget(),
+					"Discord postToDiscord stream",
+				);
+				console.log("stream.online discord ok:", context);
+				return result;
+			} catch (err) {
+				console.error("stream.online discord failed:", {
+					...context,
+					reason: describeError(err),
+				});
+				throw err;
+			}
+		};
+
 		const [telegramResult, discordResult] = await Promise.allSettled([
-			share.postToChannel(bot.telegram, text, {
-				withImage: true,
-				image,
-			}),
-			discord.postToDiscord("stream", text, discordAttachments),
+			telegramLeg(),
+			discordLeg(),
 		]);
 
 		if (telegramResult.status === "fulfilled") {
-			console.log(
-				"stream.online posted to Telegram, message_id:",
-				telegramResult.value.message_id,
-			);
-			await notify(
-				`✅ Пост в канал отправлен (message_id ${telegramResult.value.message_id})\n«${stream?.title ?? "—"}» / ${stream?.gameName ?? "—"}`,
-			);
+			await withTimeout(
+				notify(
+					`✅ Пост в канал отправлен (message_id ${telegramResult.value.message_id})\n«${stream?.title ?? "—"}» / ${stream?.gameName ?? "—"}`,
+				),
+				budget(),
+				"notifyAdmins telegram ok",
+			).catch((err) => {
+				console.error("stream.online notifyAdmins telegram ok failed:", {
+					...context,
+					reason: describeError(err),
+				});
+			});
 		} else {
-			console.error(
-				"stream.online Telegram post failed:",
-				telegramResult.reason,
-			);
-			await notify(
-				`❌ Пост о стриме не опубликован в Telegram.\n\n${describeTelegramFailure(telegramResult.reason, `канал ${appConfig.telegram.channelId}`)}`,
-			);
+			await withTimeout(
+				notify(
+					`❌ Пост о стриме не опубликован в Telegram.\n\n${describeTelegramFailure(telegramResult.reason, telegramTarget)}`,
+				),
+				budget(),
+				"notifyAdmins telegram fail",
+			).catch((err) => {
+				console.error("stream.online notifyAdmins telegram fail failed:", {
+					...context,
+					reason: describeError(err),
+				});
+			});
 		}
 
-		if (discord.discordWebhookConfigured("stream")) {
-			if (discordResult.status === "fulfilled") {
-				console.log("stream.online posted to Discord");
-			} else {
-				console.error(
-					"stream.online Discord post failed:",
-					discordResult.reason,
-				);
-				await notify(
+		if (
+			discord.discordWebhookConfigured("stream") &&
+			discordResult.status === "rejected"
+		) {
+			await withTimeout(
+				notify(
 					`❌ Пост о стриме не опубликован в Discord.\n\n${describeError(discordResult.reason)}`,
-				);
-			}
+				),
+				budget(),
+				"notifyAdmins discord fail",
+			).catch((err) => {
+				console.error("stream.online notifyAdmins discord fail failed:", {
+					...context,
+					reason: describeError(err),
+				});
+			});
 		}
 	} catch (err) {
-		console.error("stream data fetch failed:", err);
-		await notify(
-			`❌ Не удалось получить данные стрима «${channel}» из Twitch API.\n\n${describeError(err)}`,
-		);
+		console.error("stream.online handler failed:", {
+			...context,
+			reason: describeError(err),
+		});
+		await withTimeout(
+			notify(
+				`❌ Не удалось обработать stream.online «${channel}».\n\n${describeError(err)}`,
+			),
+			budget(),
+			"notifyAdmins handler failed",
+		).catch((notifyErr) => {
+			console.error("stream.online notifyAdmins handler failed:", {
+				...context,
+				reason: describeError(notifyErr),
+			});
+		});
 	}
 
 	return new Response(null, { status: 204 });
