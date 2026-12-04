@@ -1,0 +1,90 @@
+diff --git a/lib/core/network/multipart-stream.js b/lib/core/network/multipart-stream.js
+index b2fdf131f3355391a16fd73552249661555b43f5..dd0e195b5c7a01518b56fc8c68fd70accdfdc35b 100644
+--- a/lib/core/network/multipart-stream.js
++++ b/lib/core/network/multipart-stream.js
+@@ -28,29 +28,68 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
+ Object.defineProperty(exports, "__esModule", { value: true });
+ const stream = __importStar(require("stream"));
+ const check_1 = require("../helpers/check");
+-const sandwich_stream_1 = __importDefault(require("sandwich-stream"));
+ const CRNL = '\r\n';
+-class MultipartStream extends sandwich_stream_1.default {
++class MultipartStream extends stream.Readable {
+     constructor(boundary) {
+-        super({
+-            head: `--${boundary}${CRNL}`,
+-            tail: `${CRNL}--${boundary}--`,
+-            separator: `${CRNL}--${boundary}${CRNL}`,
+-        });
++        super();
++        this.boundary = boundary;
++        this.parts = [];
+     }
+     addPart(part) {
+-        const partStream = new stream.PassThrough();
+-        for (const [key, header] of Object.entries(part.headers)) {
+-            partStream.write(`${key}:${header}${CRNL}`);
+-        }
+-        partStream.write(CRNL);
+-        if (MultipartStream.isStream(part.body)) {
+-            part.body.pipe(partStream);
++        this.parts.push(part);
++    }
++    async *build() {
++        yield Buffer.from(`--${this.boundary}${CRNL}`);
++        let first = true;
++        for (const part of this.parts) {
++            if (!first)
++                yield Buffer.from(`${CRNL}--${this.boundary}${CRNL}`);
++            first = false;
++            let headers = '';
++            for (const [key, header] of Object.entries(part.headers)) {
++                headers += `${key}:${header}${CRNL}`;
++            }
++            yield Buffer.from(headers + CRNL);
++            const body = part.body;
++            if (MultipartStream.isStream(body)) {
++                const maybe = body;
++                let source;
++                if (typeof maybe[Symbol.asyncIterator] === 'function') {
++                    source = body;
++                }
++                else {
++                    const passthrough = new stream.PassThrough();
++                    body.pipe(passthrough);
++                    source = passthrough;
++                }
++                for await (const chunk of source) {
++                    yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
++                }
++            }
++            else {
++                yield Buffer.isBuffer(body) ? body : Buffer.from(String(body));
++            }
+         }
+-        else {
+-            partStream.end(part.body);
++        yield Buffer.from(`${CRNL}--${this.boundary}--`);
++    }
++    _read() {
++        if (this.chunks === undefined)
++            this.chunks = this.build();
++        this.chunks.next().then(({ value, done }) => this.push(done === true ? null : value), (error) => this.destroy(error));
++    }
++    _destroy(error, callback) {
++        const chunks = this.chunks;
++        this.chunks = undefined;
++        const returned = chunks?.return?.(undefined);
++        if (returned !== undefined)
++            returned.catch(() => undefined);
++        for (const part of this.parts) {
++            const body = part.body;
++            if (MultipartStream.isStream(body) && typeof body.destroy === 'function') {
++                body.destroy();
++            }
+         }
+-        this.add(partStream);
++        callback(error);
+     }
+     static isStream(stream) {
+         return (typeof stream === 'object' &&

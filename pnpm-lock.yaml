@@ -162,6 +162,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  telegraf@4.16.3: 8752aaa7b6d1808c14d78adc884a9703f0e9656e926b7a9768ddbae3f9bacf58
+
 importers:
 
   .:
@@ -174,7 +177,7 @@ importers:
         version: 8.2.0
       telegraf:
         specifier: ^4.16.3
-        version: 4.16.3
+        version: 4.16.3(patch_hash=8752aaa7b6d1808c14d78adc884a9703f0e9656e926b7a9768ddbae3f9bacf58)
     devDependencies:
       '@types/node':
         specifier: ^26.5.1
@@ -901,7 +904,7 @@ snapshots:
 
   sandwich-stream@2.0.2: {}
 
-  telegraf@4.16.3:
+  telegraf@4.16.3(patch_hash=8752aaa7b6d1808c14d78adc884a9703f0e9656e926b7a9768ddbae3f9bacf58):
     dependencies:
       '@telegraf/types': 7.1.0
       abort-controller: 3.0.0
